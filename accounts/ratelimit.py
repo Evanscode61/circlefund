@@ -53,13 +53,13 @@ class ProfileChangeThrottle(FixedWindowThrottle):
     scope = "profile_change"
 
     def allow_request(self, request, view) -> bool:
-        if (
-            request.method != "PATCH"
-            or not isinstance(request.data, Mapping)
-            or "action" not in request.data
+        if request.method == "POST" or (
+            request.method == "PATCH"
+            and isinstance(request.data, Mapping)
+            and "action" in request.data
         ):
-            return True
-        return super().allow_request(request, view)
+            return super().allow_request(request, view)
+        return True
 
     def get_cache_key(self, request, view) -> str:
         return self.cache_format % {"scope": self.scope, "ident": request.user.pk}

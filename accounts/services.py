@@ -7,12 +7,15 @@ from django.conf import settings
 from django.contrib.auth import authenticate
 from django.contrib.auth.password_validation import validate_password
 from django.contrib.auth.tokens import PasswordResetTokenGenerator
+from django.core import signing
 from django.core.exceptions import PermissionDenied, ValidationError
 from django.core.mail import send_mail
 from django.db import IntegrityError, transaction
 from django.http import HttpRequest
 from django.utils import timezone
+from django.utils.crypto import constant_time_compare, salted_hmac
 from kombu.exceptions import OperationalError
+from rest_framework.exceptions import Throttled
 from rest_framework.request import Request
 from rest_framework_simplejwt.settings import api_settings as jwt_settings
 
@@ -21,7 +24,7 @@ from base.tasks import deliver_password_reset_otp
 from chamas.models import Invitation
 from common.validators import normalize_email
 
-from .models import User
+from .models import OTPChallenge, User
 from .ratelimit import LoginAccountThrottle
 
 logger = logging.getLogger(__name__)
@@ -32,6 +35,9 @@ password_reset_tokens.key_salt = "accounts.password-reset.authorization"
 class AccountService:
     password_reset_purpose = "password_reset"
     email_change_purpose = "email_change"
+    email_verification_purpose = "email_verification"
+    login_email_purpose = "login_email_verification"
+    login_challenge_salt = "accounts.login.challenge"
 
     @staticmethod
     def authenticate_user(
@@ -65,6 +71,94 @@ class AccountService:
         ):
             return authenticated
         return None
+
+    @classmethod
+    @transaction.atomic
+    def start_login(
+        cls,
+        *,
+        request: Request,
+        password: str,
+        email: str | None = None,
+        username: str | None = None,
+    ) -> tuple[User, str | None] | None:
+        authenticated = cls.authenticate_user(
+            request=request, password=password, email=email, username=username
+        )
+        if authenticated is None:
+            return None
+        user = User.objects.select_for_update().filter(pk=authenticated.pk).first()
+        if (
+            user is None
+            or not user.is_active
+            or user.password != authenticated.password
+            or user.email != authenticated.email
+            or user.refresh_token_version != authenticated.refresh_token_version
+        ):
+            return None
+        if user.is_email_verified:
+            return user, None
+        email = normalize_email(user.email)
+        if not email:
+            raise ValidationError({"email": "Add an email address before signing in."})
+        cls._validate_unique_contact(email=email, exclude_user=user)
+        cls._issue_email_code(user, cls.login_email_purpose, email, "sign-in")
+        otp_challenge = OTPChallenge.objects.get(
+            user=user, purpose=cls.login_email_purpose
+        )
+        if otp_challenge.consumed_at is not None:
+            retry_at = otp_challenge.issued_at + OTPService.resend_cooldown
+            raise Throttled(wait=max(1, (retry_at - timezone.now()).total_seconds()))
+        proof = signing.dumps(
+            [str(user.pk), cls._login_challenge_digest(user, otp_challenge)],
+            salt=cls.login_challenge_salt,
+        )
+        return user, proof
+
+    @classmethod
+    @transaction.atomic
+    def complete_login(cls, *, login_challenge: str, otp: str) -> User | None:
+        try:
+            user_id, digest = signing.loads(
+                login_challenge, salt=cls.login_challenge_salt, max_age=OTPService.lifetime
+            )
+        except signing.BadSignature:
+            return None
+        user = User.objects.select_for_update().filter(pk=user_id, is_active=True).first()
+        if (
+            user is None
+            or user.is_email_verified
+            or not jwt_settings.USER_AUTHENTICATION_RULE(user)
+        ):
+            return None
+        email = normalize_email(user.email)
+        challenge = OTPChallenge.objects.filter(
+            user=user, purpose=cls.login_email_purpose
+        ).first()
+        if (
+            challenge is None
+            or not constant_time_compare(
+                digest, cls._login_challenge_digest(user, challenge)
+            )
+            or not OTPService.verify(
+                user=user, purpose=cls.login_email_purpose, recipient=email, code=otp
+            )
+        ):
+            return None
+        cls._validate_unique_contact(email=email, exclude_user=user)
+        cls._mark_email_verified(user, email)
+        OTPService.invalidate(user=user, purpose=cls.email_verification_purpose)
+        return user
+
+    @staticmethod
+    def _login_challenge_digest(user: User, challenge: OTPChallenge) -> str:
+        # Bind proof of the password check to the current account and OTP issuance.
+        return salted_hmac(
+            "accounts.login.challenge-state",
+            f"{user.password}:{user.email}:{user.refresh_token_version}:"
+            f"{challenge.issued_at.isoformat()}:{challenge.code_hash}",
+            algorithm="sha256",
+        ).hexdigest()
 
     @classmethod
     def register_user(
@@ -182,6 +276,8 @@ class AccountService:
         user.save(update_fields=("password", "refresh_token_version", "updated_at"))
         OTPService.invalidate(user=user, purpose=cls.password_reset_purpose)
         OTPService.invalidate(user=user, purpose=cls.email_change_purpose)
+        OTPService.invalidate(user=user, purpose=cls.email_verification_purpose)
+        OTPService.invalidate(user=user, purpose=cls.login_email_purpose)
 
     @staticmethod
     @transaction.atomic
@@ -192,6 +288,35 @@ class AccountService:
                 setattr(user, field, value)
             user.save(update_fields=(*changes, "updated_at"))
         return user
+
+    @classmethod
+    @transaction.atomic
+    def verify_email(cls, user: User, *, otp: str | None = None) -> bool | None:
+        """Return None for a code request and whether confirmation succeeded otherwise."""
+        user = cls._lock_active_account(user)
+        if user.is_email_verified:
+            return otp is None
+
+        email = normalize_email(user.email)
+        if not email:
+            raise ValidationError({"email": "Add an email address before verifying it."})
+        cls._validate_unique_contact(email=email, exclude_user=user)
+        if otp is None:
+            cls._issue_email_code(user, cls.email_verification_purpose, email, "email verification")
+            return None
+        if not OTPService.verify(
+            user=user, purpose=cls.email_verification_purpose, recipient=email, code=otp,
+        ):
+            return False
+
+        cls._mark_email_verified(user, email)
+        return True
+
+    @classmethod
+    def _mark_email_verified(cls, user: User, email: str) -> None:
+        user.is_email_verified = True
+        user.save(update_fields=("is_email_verified", "updated_at"))
+        cls._link_email_invitations(user, email)
 
     @classmethod
     @transaction.atomic
@@ -234,6 +359,14 @@ class AccountService:
         except IntegrityError:
             cls._validate_unique_contact(email=email, exclude_user=user)
             raise
+        cls._link_email_invitations(user, email)
+        OTPService.invalidate(user=user, purpose=cls.password_reset_purpose)
+        OTPService.invalidate(user=user, purpose=cls.email_verification_purpose)
+        OTPService.invalidate(user=user, purpose=cls.login_email_purpose)
+        return user
+
+    @staticmethod
+    def _link_email_invitations(user: User, email: str) -> None:
         now = timezone.now()
         Invitation.objects.filter(
             email=email,
@@ -241,8 +374,6 @@ class AccountService:
             status=Invitation.Status.PENDING,
             expires_at__gt=now,
         ).update(invited_user=user, updated_at=now)
-        OTPService.invalidate(user=user, purpose=cls.password_reset_purpose)
-        return user
 
     @classmethod
     @transaction.atomic
@@ -286,7 +417,12 @@ class AccountService:
                 "updated_at",
             )
         )
-        for purpose in (cls.password_reset_purpose, cls.email_change_purpose):
+        for purpose in (
+            cls.password_reset_purpose,
+            cls.email_change_purpose,
+            cls.email_verification_purpose,
+            cls.login_email_purpose,
+        ):
             OTPService.invalidate(user=user, purpose=purpose)
 
     @staticmethod
