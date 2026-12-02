@@ -76,15 +76,22 @@ class MembershipNotesSerializer(serializers.ModelSerializer):
         return super().to_internal_value(data)
 
 
-class InviteMemberSerializer(serializers.Serializer):
-    email = serializers.EmailField(max_length=254)
+class RoleCodeSerializer(serializers.Serializer):
     role_code = serializers.SlugField(max_length=200, allow_unicode=True)
-
-    def validate_email(self, value: str) -> str:
-        return normalize_email(value)
 
     def validate_role_code(self, value: str) -> str:
         return value.lower()
+
+
+class SuspendMembershipSerializer(serializers.Serializer):
+    reason = serializers.CharField(max_length=2000)
+
+
+class InviteMemberSerializer(RoleCodeSerializer):
+    email = serializers.EmailField(max_length=254)
+
+    def validate_email(self, value: str) -> str:
+        return normalize_email(value)
 
 
 class InvitationSerializer(serializers.ModelSerializer):

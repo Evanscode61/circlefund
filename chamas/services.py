@@ -14,9 +14,9 @@ from django.db.models import Q, QuerySet
 from django.utils import timezone
 from rest_framework.exceptions import NotFound
 
-from accounts.access import DEFAULT_ROLES, create_default_roles, has_permission
+from accounts.access import DEFAULT_ROLES, create_default_roles
 from accounts.models import Role, User
-from common.exceptions import InvitationConflict
+from common.exceptions import InvitationConflict, MembershipConflict
 from common.validators import normalize_email
 
 from .models import Group, Invitation, InvitationEvent, Membership
@@ -43,8 +43,80 @@ class GroupService:
         )
         return group
 
+    @staticmethod
+    def lock_group(group_id: UUID) -> Group:
+        group = Group.objects.select_for_update(no_key=True).filter(pk=group_id).first()
+        if group is None:
+            raise NotFound("Group not found.")
+        return group
+
 
 class MembershipService:
+    @classmethod
+    def change_role(
+        cls, *, acting_membership: Membership, membership_id: UUID, role_code: str
+    ) -> Membership:
+        """Assign a role under the group lock held by the permission decorator."""
+        group = acting_membership.group
+        membership = cls._lock_active_membership(group, membership_id)
+        role = (
+            group.roles.select_for_update(no_key=True)
+            .filter(code=role_code, is_active=True)
+            .first()
+        )
+        if role is None:
+            raise ValidationError({"role_code": "Choose an active role in this group."})
+        if role.code == "owner" or cls._is_owner(membership):
+            raise MembershipConflict("Owner roles cannot be changed through this action.")
+        if role.permissions.exclude(
+            pk__in=acting_membership.role.permissions.values("pk")
+        ).exists():
+            raise PermissionDenied(
+                "You cannot assign a role with permissions you do not have."
+            )
+        return cls.assign_role(membership, role)
+
+    @classmethod
+    def suspend(
+        cls, *, acting_membership: Membership, membership_id: UUID, reason: str
+    ) -> Membership:
+        """Suspend a membership under the group lock held by the permission decorator."""
+        group = acting_membership.group
+        membership = cls._lock_active_membership(group, membership_id)
+        if cls._is_owner(membership):
+            if not cls._is_owner(acting_membership):
+                raise PermissionDenied("Only an owner can suspend another owner.")
+            if not group.memberships.filter(
+                status=Membership.Status.ACTIVE,
+                role__group=group,
+                role__code="owner",
+                role__is_active=True,
+            ).exclude(pk=membership.pk).exists():
+                raise MembershipConflict("The last active owner cannot be suspended.")
+        membership.status = Membership.Status.SUSPENDED
+        membership.status_reason = reason
+        membership.save(update_fields=("status", "status_reason", "updated_at"))
+        return membership
+
+    @staticmethod
+    def _lock_active_membership(group: Group, membership_id: UUID) -> Membership:
+        membership = (
+            group.memberships.select_for_update(of=("self",))
+            .select_related("user", "role")
+            .filter(pk=membership_id)
+            .first()
+        )
+        if membership is None:
+            raise NotFound("Membership not found.")
+        if membership.status != Membership.Status.ACTIVE:
+            raise MembershipConflict("This membership is not active.")
+        return membership
+
+    @staticmethod
+    def _is_owner(membership: Membership) -> bool:
+        role = membership.group_role
+        return role is not None and role.code == "owner"
+
     @staticmethod
     @transaction.atomic
     def assign_role(membership: Membership, role: Role) -> Membership:
@@ -103,19 +175,18 @@ class MembershipService:
 
 class InvitationService:
     @classmethod
-    @transaction.atomic
     def invite(
-        cls, *, group_id: UUID, actor: User, email: str, role_code: str
+        cls, *, acting_membership: Membership, email: str, role_code: str
     ) -> Invitation:
-        group = cls._lock_group(group_id)
-        membership = cls._require_permission(group, actor, "members.invite")
+        """Create an invitation under the group lock held by the permission decorator."""
+        group = acting_membership.group
         cls._check_group_open(group)
         role = cls._assignable_role(group, code=role_code)
         if role is None:
             raise ValidationError(
                 {"role_code": "Choose an active, assignable role in this group."}
             )
-        cls._check_role_delegation(membership, role)
+        cls._check_role_delegation(acting_membership, role)
         email = normalize_email(email)
         if group.memberships.filter(
             status=Membership.Status.ACTIVE, user__email__iexact=email
@@ -143,13 +214,15 @@ class InvitationService:
             group=group,
             email=email,
             role=role,
-            invited_by=actor,
+            invited_by_id=acting_membership.user_id,
             invited_user=invited_user,
             token_hash=cls._token_hash(token),
             expires_at=now + timedelta(hours=settings.GROUP_INVITATION_TTL_HOURS),
         )
         InvitationEvent.objects.create(
-            invitation=invitation, actor=actor, action=InvitationEvent.Action.CREATED
+            invitation=invitation,
+            actor_id=acting_membership.user_id,
+            action=InvitationEvent.Action.CREATED,
         )
         transaction.on_commit(partial(cls._send_email, invitation, token))
         return invitation
@@ -221,10 +294,11 @@ class InvitationService:
         return invitation
 
     @classmethod
-    @transaction.atomic
-    def revoke(cls, *, group_id: UUID, invitation_id: UUID, actor: User) -> Invitation:
-        group = cls._lock_group(group_id)
-        cls._require_permission(group, actor, "members.manage")
+    def revoke(
+        cls, *, acting_membership: Membership, invitation_id: UUID
+    ) -> Invitation:
+        """Revoke an invitation under the group lock held by the permission decorator."""
+        group = acting_membership.group
         invitation = (
             group.invitations.select_for_update().filter(pk=invitation_id).first()
         )
@@ -235,7 +309,9 @@ class InvitationService:
         invitation.revoked_at = timezone.now()
         invitation.save(update_fields=("status", "revoked_at", "updated_at"))
         InvitationEvent.objects.create(
-            invitation=invitation, actor=actor, action=InvitationEvent.Action.REVOKED
+            invitation=invitation,
+            actor_id=acting_membership.user_id,
+            action=InvitationEvent.Action.REVOKED,
         )
         return invitation
 
@@ -252,7 +328,7 @@ class InvitationService:
         if group_id is None:
             raise NotFound("Invitation not found.")
         actor = User.objects.select_for_update(no_key=True).get(pk=actor.pk)
-        group = cls._lock_group(group_id)
+        group = GroupService.lock_group(group_id)
         invitation = (
             group.invitations.select_for_update().filter(token_hash=token_hash).first()
         )
@@ -270,29 +346,6 @@ class InvitationService:
         cls._check_pending(invitation)
         invitation.group = group
         return invitation, actor
-
-    @staticmethod
-    def _lock_group(group_id: UUID) -> Group:
-        group = Group.objects.select_for_update(no_key=True).filter(pk=group_id).first()
-        if group is None:
-            raise NotFound("Group not found.")
-        return group
-
-    @staticmethod
-    def _require_permission(group: Group, actor: User, permission: str) -> Membership:
-        membership = (
-            group.memberships.select_related("role")
-            .filter(
-                user=actor,
-                status=Membership.Status.ACTIVE,
-            )
-            .first()
-        )
-        if membership is None:
-            raise NotFound("Group not found.")
-        if not has_permission(membership, permission):
-            raise PermissionDenied("You do not have permission to perform this action.")
-        return membership
 
     @staticmethod
     def _check_pending(invitation: Invitation) -> None:

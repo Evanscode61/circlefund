@@ -2,6 +2,7 @@ from django.urls import path
 
 from .views import (
     AcceptInvitationView,
+    AssignMembershipRoleView,
     GroupDetailView,
     GroupListCreateView,
     GroupMembersView,
@@ -9,6 +10,7 @@ from .views import (
     MembershipUpdateView,
     RejectInvitationView,
     RevokeInvitationView,
+    SuspendMembershipView,
 )
 
 urlpatterns = [
@@ -27,6 +29,16 @@ urlpatterns = [
         "groups/<uuid:group_id>/members/<uuid:membership_id>/",
         MembershipUpdateView.as_view(),
         name="group-membership-update",
+    ),
+    path(
+        "groups/<uuid:group_id>/members/<uuid:membership_id>/assign-role/",
+        AssignMembershipRoleView.as_view(),
+        name="group-membership-assign-role",
+    ),
+    path(
+        "groups/<uuid:group_id>/members/<uuid:membership_id>/suspend/",
+        SuspendMembershipView.as_view(),
+        name="group-membership-suspend",
     ),
     path(
         "groups/<uuid:group_id>/invitations/<uuid:invitation_id>/revoke/",
