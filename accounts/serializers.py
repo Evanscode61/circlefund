@@ -117,6 +117,10 @@ class AccountTokenSerializer(LoginSerializer):
         return attrs
 
 
+class LoginOTPSerializer(serializers.Serializer):
+    otp = serializers.RegexField(OTP_PATTERN, max_length=6, write_only=True)
+
+
 class AccountTokenRefreshSerializer(TokenRefreshSerializer):
     token_class = AccountRefreshToken
 
@@ -127,6 +131,18 @@ class ForgotPasswordSerializer(serializers.Serializer):
 
 class VerifyPasswordOTPSerializer(ForgotPasswordSerializer):
     otp = serializers.RegexField(OTP_PATTERN, max_length=6, write_only=True)
+
+
+class VerifyEmailSerializer(serializers.Serializer):
+    otp = serializers.RegexField(OTP_PATTERN, max_length=6, write_only=True, required=False)
+
+    def validate(self, attrs) -> dict[str, str]:
+        unexpected = set(self.initial_data) - self.fields.keys()
+        if unexpected:
+            raise serializers.ValidationError({
+                field: "This field is not accepted." for field in sorted(unexpected)
+            })
+        return attrs
 
 
 class ResetPasswordSerializer(serializers.Serializer):

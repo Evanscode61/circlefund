@@ -20,6 +20,8 @@ from .serializers import (
     InviteMemberSerializer,
     MembershipNotesSerializer,
     MembershipSerializer,
+    RoleCodeSerializer,
+    SuspendMembershipSerializer,
 )
 from .services import GroupService, InvitationService, MembershipService
 
@@ -118,15 +120,53 @@ class MembershipUpdateView(APIView):
         )
 
 
+class AssignMembershipRoleView(APIView):
+    permission_classes = (IsAuthenticated,)
+
+    @require_permission("members.assign_role", lock_group=True)
+    def post(
+        self, request: Request, membership_id: UUID, *, acting_membership: Membership
+    ) -> Response:
+        serializer = RoleCodeSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        membership = MembershipService.change_role(
+            acting_membership=acting_membership,
+            membership_id=membership_id,
+            **serializer.validated_data,
+        )
+        return APIResponse.success(
+            "Membership role assigned", GroupMemberSerializer(membership).data
+        )
+
+
+class SuspendMembershipView(APIView):
+    permission_classes = (IsAuthenticated,)
+
+    @require_permission("members.manage", lock_group=True)
+    def post(
+        self, request: Request, membership_id: UUID, *, acting_membership: Membership
+    ) -> Response:
+        serializer = SuspendMembershipSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        membership = MembershipService.suspend(
+            acting_membership=acting_membership,
+            membership_id=membership_id,
+            **serializer.validated_data,
+        )
+        return APIResponse.success(
+            "Membership suspended", GroupMemberSerializer(membership).data
+        )
+
+
 class InviteMemberView(APIView):
     permission_classes = (IsAuthenticated,)
 
-    @require_permission("members.invite")
-    def post(self, request: Request, group_id: UUID) -> Response:
+    @require_permission("members.invite", lock_group=True)
+    def post(self, request: Request, *, acting_membership: Membership) -> Response:
         serializer = InviteMemberSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
         invitation = InvitationService.invite(
-            group_id=group_id, actor=request.user, **serializer.validated_data
+            acting_membership=acting_membership, **serializer.validated_data
         )
         return APIResponse.created(
             "Invitation created", InvitationSerializer(invitation).data
@@ -154,9 +194,11 @@ class RejectInvitationView(APIView):
 class RevokeInvitationView(APIView):
     permission_classes = (IsAuthenticated,)
 
-    @require_permission("members.manage")
-    def post(self, request: Request, group_id: UUID, invitation_id: UUID) -> Response:
+    @require_permission("members.manage", lock_group=True)
+    def post(
+        self, request: Request, invitation_id: UUID, *, acting_membership: Membership
+    ) -> Response:
         InvitationService.revoke(
-            group_id=group_id, invitation_id=invitation_id, actor=request.user
+            acting_membership=acting_membership, invitation_id=invitation_id
         )
         return APIResponse.success("Invitation revoked")

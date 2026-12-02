@@ -1,7 +1,9 @@
 import logging
 from collections.abc import Mapping
 
+from django.conf import settings
 from django.contrib.auth.models import update_last_login
+from django.urls import reverse
 from django.utils.decorators import method_decorator
 from django.views.decorators.cache import never_cache
 from rest_framework import status
@@ -14,9 +16,11 @@ from rest_framework.views import APIView
 from rest_framework_simplejwt.authentication import JWTAuthentication
 from rest_framework_simplejwt.settings import api_settings as jwt_settings
 
+from base.otp import OTPService
 from base.tokens import AccountRefreshToken
 from common.response_provider import APIResponse
 
+from .models import User
 from .ratelimit import (
     LoginThrottle,
     PasswordRecoveryThrottle,
@@ -30,16 +34,19 @@ from .serializers import (
     ChangePhoneSerializer,
     CurrentPasswordSerializer,
     ForgotPasswordSerializer,
+    LoginOTPSerializer,
     LoginSerializer,
     ProfileSerializer,
     RegisteredUserSerializer,
     RegistrationSerializer,
     ResetPasswordSerializer,
+    VerifyEmailSerializer,
     VerifyPasswordOTPSerializer,
 )
 from .services import AccountService
 
 logger = logging.getLogger(__name__)
+LOGIN_OTP_COOKIE = "circlefund_pending_login"
 
 
 class RegisterView(APIView):
@@ -70,13 +77,32 @@ class LoginView(GenericAPIView):
     def post(self, request: Request) -> Response:
         serializer = self.get_serializer(data=request.data)
         serializer.is_valid(raise_exception=True)
-        user = AccountService.authenticate_user(
+        login = AccountService.start_login(
             request=request, **serializer.validated_data
         )
-        if user is None:
+        if login is None:
             logger.info("Account login rejected")
             raise AuthenticationFailed("Invalid email or password.")
 
+        user, login_challenge = login
+        if login_challenge is not None:
+            response = APIResponse.success(
+                "Check your email for a sign-in code.",
+                http_status=status.HTTP_202_ACCEPTED,
+            )
+            response.set_cookie(
+                LOGIN_OTP_COOKIE,
+                login_challenge,
+                max_age=int(OTPService.lifetime.total_seconds()),
+                path=reverse("login-verify-otp"),
+                secure=request.is_secure() or not settings.DEBUG,
+                httponly=True,
+                samesite="Strict",
+            )
+            return response
+        return self._token_response(user)
+
+    def _token_response(self, user: User) -> Response:
         refresh = AccountRefreshToken.for_user(user)
         if jwt_settings.UPDATE_LAST_LOGIN:
             update_last_login(None, user)
@@ -88,12 +114,33 @@ class LoginView(GenericAPIView):
         }
         if self.include_user:
             data["user"] = LoginSerializer(user).data
-        return Response(data)
+        response = Response(data)
+        response.delete_cookie(
+            LOGIN_OTP_COOKIE, path=reverse("login-verify-otp"), samesite="Strict"
+        )
+        return response
 
 
 class AccountTokenView(LoginView):
     serializer_class = AccountTokenSerializer
     include_user = False
+
+
+class LoginOTPView(LoginView):
+    serializer_class = LoginOTPSerializer
+
+    def post(self, request: Request) -> Response:
+        serializer = self.get_serializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        login_challenge = request.COOKIES.get(LOGIN_OTP_COOKIE)
+        if not login_challenge:
+            return APIResponse.bad_request("Sign in with your email and password first.")
+        user = AccountService.complete_login(
+            login_challenge=login_challenge, **serializer.validated_data
+        )
+        if user is None:
+            return APIResponse.bad_request("Invalid or expired sign-in code.")
+        return self._token_response(user)
 
 
 @method_decorator(never_cache, name="dispatch")
@@ -140,6 +187,26 @@ class ResetPasswordView(PasswordRecoveryView):
         if not AccountService.reset_password(**serializer.validated_data):
             return APIResponse.bad_request("Invalid or expired reset token.")
         return APIResponse.success("Password reset successfully.")
+
+
+@method_decorator(never_cache, name="dispatch")
+class VerifyEmailView(GenericAPIView):
+    permission_classes = (IsAuthenticated,)
+    throttle_classes = (ProfileChangeThrottle,)
+    serializer_class = VerifyEmailSerializer
+
+    def post(self, request: Request) -> Response:
+        serializer = self.get_serializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        verified = AccountService.verify_email(request.user, **serializer.validated_data)
+        if verified is None:
+            return APIResponse.success(
+                "Check your email for a verification code.",
+                http_status=status.HTTP_202_ACCEPTED,
+            )
+        if not verified:
+            return APIResponse.bad_request("Invalid or expired verification code.")
+        return APIResponse.success("Email verified.", {"is_email_verified": True})
 
 
 @method_decorator(never_cache, name="dispatch")
