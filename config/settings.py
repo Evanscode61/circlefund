@@ -38,6 +38,7 @@ INSTALLED_APPS = [
     "accounts.apps.AccountsConfig",
     "common.apps.CommonConfig",
     "chamas.apps.ChamasConfig",
+    "contributions.apps.ContributionsConfig",
     "utils.apps.UtilsConfig",
     "base.apps.BaseConfig",
     "rest_framework",
