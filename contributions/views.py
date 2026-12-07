@@ -10,12 +10,7 @@ from utils.decorator import require_permission
 from utils.pagination import paginated_response
 
 from .serializers import ContributionPlanSerializer, ContributionPlansQuerySerializer
-from .services import (
-    create_contribution_plan,
-    get_contribution_plan_details,
-    get_contribution_plans,
-    update_contribution_plan,
-)
+from .services import ContributionPlanService
 
 
 class ContributionPlanListCreateView(APIView):
@@ -23,7 +18,9 @@ class ContributionPlanListCreateView(APIView):
     def get(self, request: Request, group_id: UUID) -> Response:
         query = ContributionPlansQuerySerializer(data=request.query_params.dict())
         query.is_valid(raise_exception=True)
-        plans = get_contribution_plans(group_id, **query.validated_data)
+        plans = ContributionPlanService.get_contribution_plans(
+            group_id, **query.validated_data
+        )
         return paginated_response(
             request,
             plans,
@@ -37,7 +34,7 @@ class ContributionPlanListCreateView(APIView):
     def post(self, request: Request, *, acting_membership: Membership) -> Response:
         serializer = ContributionPlanSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
-        plan = create_contribution_plan(
+        plan = ContributionPlanService.create_contribution_plan(
             acting_membership=acting_membership, **serializer.validated_data
         )
         return APIResponse.created(
@@ -48,7 +45,7 @@ class ContributionPlanListCreateView(APIView):
 class ContributionPlanDetailView(APIView):
     @require_permission("contributions.view")
     def get(self, request: Request, group_id: UUID, plan_id: UUID) -> Response:
-        plan = get_contribution_plan_details(group_id, plan_id)
+        plan = ContributionPlanService.get_contribution_plan_details(group_id, plan_id)
         return APIResponse.success(
             "Contribution plan retrieved", ContributionPlanSerializer(plan).data
         )
@@ -57,10 +54,14 @@ class ContributionPlanDetailView(APIView):
     def patch(
         self, request: Request, plan_id: UUID, *, acting_membership: Membership
     ) -> Response:
-        plan = get_contribution_plan_details(acting_membership.group_id, plan_id)
+        plan = ContributionPlanService.get_contribution_plan_details(
+            acting_membership.group_id, plan_id
+        )
         serializer = ContributionPlanSerializer(plan, data=request.data, partial=True)
         serializer.is_valid(raise_exception=True)
-        plan = update_contribution_plan(plan, **serializer.validated_data)
+        plan = ContributionPlanService.update_contribution_plan(
+            plan, **serializer.validated_data
+        )
         return APIResponse.success(
             "Contribution plan updated", ContributionPlanSerializer(plan).data
         )
