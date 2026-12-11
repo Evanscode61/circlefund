@@ -1,11 +1,12 @@
 from calendar import monthrange
 from datetime import date, timedelta
+from decimal import Decimal
 
 from django.conf import settings
 from django.db import models
 from django.db.models import F, Q
 
-from base.models import GenericBaseModel
+from base.models import BaseModel, GenericBaseModel
 
 
 class AmountType(models.TextChoices):
@@ -52,9 +53,14 @@ class ContributionPlan(GenericBaseModel):
     due_day_of_month = models.PositiveSmallIntegerField(null=True, blank=True)
     due_offset_days = models.PositiveSmallIntegerField(null=True, blank=True)
     is_active = models.BooleanField(default=True)
+    allow_fixed_amount_overrides = models.BooleanField(default=False)
+    allow_member_cancellation = models.BooleanField(default=True)
 
     class Meta:
         constraints = [
+            models.UniqueConstraint(
+                fields=("id", "group"), name="contrib_plan_id_group_unique"
+            ),
             models.CheckConstraint(
                 condition=(
                     Q(amount_type=AmountType.ANY, default_amount__isnull=True)
@@ -151,3 +157,130 @@ class ContributionPlan(GenericBaseModel):
     def _calendar_due_in_month(month: date, calendar_day: int) -> date:
         last_day = monthrange(month.year, month.month)[1]
         return month.replace(day=min(calendar_day, last_day))
+
+    def next_subscription_start(self, today: date) -> date:
+        """Return the next cycle boundary anchored to the original plan start."""
+        if self.frequency == Frequency.ONCE:
+            return today
+        if self.frequency in (Frequency.WEEKLY, Frequency.BIWEEKLY):
+            interval = 7 if self.frequency == Frequency.WEEKLY else 14
+            elapsed = (today - self.start_date).days
+            return self.start_date + timedelta(days=(elapsed // interval + 1) * interval)
+
+        interval = 1 if self.frequency == Frequency.MONTHLY else 3
+        start_month = self.start_date.year * 12 + self.start_date.month - 1
+        current_month = today.year * 12 + today.month - 1
+        cycle_month = start_month + ((current_month - start_month) // interval) * interval
+        year, month = divmod(cycle_month, 12)
+        candidate = self._calendar_due_in_month(
+            date(year, month + 1, 1), self.start_date.day
+        )
+        if candidate > today:
+            return candidate
+        year, month = divmod(cycle_month + interval, 12)
+        return self._calendar_due_in_month(
+            date(year, month + 1, 1), self.start_date.day
+        )
+
+
+class SubscriptionStatus(models.TextChoices):
+    ACTIVE = "active", "Active"
+    PAUSED = "paused", "Paused"
+    CANCELLED = "cancelled", "Cancelled"
+
+
+class MemberSubscription(BaseModel):
+    group = models.ForeignKey(
+        "chamas.Group", on_delete=models.PROTECT, related_name="member_subscriptions"
+    )
+    plan = models.ForeignKey(
+        ContributionPlan, on_delete=models.PROTECT, related_name="subscriptions"
+    )
+    membership = models.ForeignKey(
+        "chamas.Membership", on_delete=models.PROTECT, related_name="subscriptions"
+    )
+    custom_expected_amount = models.DecimalField(
+        max_digits=14, decimal_places=2, null=True, blank=True
+    )
+    status = models.CharField(
+        max_length=10, choices=SubscriptionStatus.choices, default=SubscriptionStatus.ACTIVE
+    )
+    start_date = models.DateField()
+    end_date = models.DateField(null=True, blank=True)
+    status_effective_date = models.DateField()
+    amount_effective_date = models.DateField()
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                fields=("plan", "membership"),
+                condition=Q(status__in=(SubscriptionStatus.ACTIVE, SubscriptionStatus.PAUSED)),
+                name="contrib_subscription_open_unique",
+            ),
+            models.CheckConstraint(
+                condition=(
+                    Q(status=SubscriptionStatus.CANCELLED, end_date__isnull=False)
+                    | Q(
+                        status__in=(SubscriptionStatus.ACTIVE, SubscriptionStatus.PAUSED),
+                        end_date__isnull=True,
+                    )
+                ),
+                name="contrib_subscription_status_end",
+            ),
+            models.CheckConstraint(
+                condition=Q(end_date__isnull=True) | Q(end_date__gte=F("start_date")),
+                name="contrib_subscription_dates",
+            ),
+            models.CheckConstraint(
+                condition=(
+                    Q(custom_expected_amount__isnull=True)
+                    | Q(custom_expected_amount__gt=0, custom_expected_amount__lte="999999999999.99")
+                ),
+                name="contrib_subscription_amount",
+            ),
+        ]
+        indexes = [
+            models.Index(
+                fields=("group", "membership", "-date_created"),
+                name="contrib_sub_group_member_idx",
+            ),
+        ]
+
+    @property
+    def expected_amount(self) -> Decimal | None:
+        if self.custom_expected_amount is not None:
+            return self.custom_expected_amount
+        return self.plan.default_amount
+
+
+class SubscriptionRevisionKind(models.TextChoices):
+    STATUS = "status", "Status"
+    AMOUNT = "amount", "Amount"
+
+
+class SubscriptionRevision(models.Model):
+    """Effective-dated participation and amount changes recorded independently."""
+
+    # For each kind, a later revision supersedes earlier revisions from its effective date.
+    subscription = models.ForeignKey(
+        MemberSubscription, on_delete=models.PROTECT, related_name="revisions"
+    )
+    changed_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT)
+    kind = models.CharField(max_length=6, choices=SubscriptionRevisionKind.choices)
+    status = models.CharField(max_length=10, choices=SubscriptionStatus.choices, blank=True)
+    custom_expected_amount = models.DecimalField(
+        max_digits=14, decimal_places=2, null=True, blank=True
+    )
+    expected_amount = models.DecimalField(
+        max_digits=14, decimal_places=2, null=True, blank=True
+    )
+    effective_date = models.DateField()
+    date_created = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        indexes = [
+            models.Index(
+                fields=("subscription", "kind", "effective_date"),
+                name="contrib_sub_revision_date_idx",
+            ),
+        ]

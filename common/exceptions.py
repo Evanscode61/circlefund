@@ -19,6 +19,10 @@ class MembershipConflict(APIException):
     status_code = 409
 
 
+class SubscriptionConflict(APIException):
+    status_code = 409
+
+
 def custom_exception_handler(exc, context) -> Response | None:
     if isinstance(exc, DjangoValidationError):
         detail = exc.message_dict if hasattr(exc, "error_dict") else exc.messages
