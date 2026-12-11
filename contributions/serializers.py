@@ -9,6 +9,7 @@ from .models import (
     AmountType,
     ContributionPlan,
     Frequency,
+    MemberSubscription,
 )
 
 
@@ -43,6 +44,8 @@ class ContributionPlanSerializer(serializers.ModelSerializer):
             "due_day_of_month",
             "due_offset_days",
             "is_active",
+            "allow_fixed_amount_overrides",
+            "allow_member_cancellation",
             "date_created",
             "updated_at",
         )
@@ -150,4 +153,44 @@ class ContributionPlansQuerySerializer(serializers.Serializer):
     ordering = serializers.ChoiceField(
         choices=("date_created", "-date_created", "name", "-name"),
         default="-date_created",
+    )
+
+
+class MemberSubscriptionSerializer(serializers.ModelSerializer):
+    group_id = serializers.UUIDField()
+    plan_id = serializers.UUIDField()
+    membership_id = serializers.UUIDField()
+    currency = serializers.CharField(source="group.currency")
+    expected_amount = serializers.DecimalField(max_digits=14, decimal_places=2)
+
+    class Meta:
+        model = MemberSubscription
+        fields = (
+            "id", "group_id", "plan_id", "membership_id", "currency",
+            "custom_expected_amount", "expected_amount", "status", "start_date",
+            "end_date", "status_effective_date", "amount_effective_date",
+            "date_created", "updated_at",
+        )
+        read_only_fields = fields
+
+
+class MemberSubscriptionUpdateSerializer(serializers.Serializer):
+    custom_expected_amount = serializers.DecimalField(
+        max_digits=14, decimal_places=2, allow_null=True
+    )
+
+    def to_internal_value(self, data: Any) -> dict[str, Any]:
+        if isinstance(data, Mapping):
+            unexpected = set(data) - self.fields.keys()
+            if unexpected:
+                raise serializers.ValidationError(
+                    {field: "This field is not accepted." for field in sorted(unexpected)}
+                )
+        return super().to_internal_value(data)
+
+
+class MemberSubscriptionCreateSerializer(MemberSubscriptionUpdateSerializer):
+    membership_id = serializers.UUIDField(required=False)
+    custom_expected_amount = serializers.DecimalField(
+        max_digits=14, decimal_places=2, allow_null=True, required=False
     )

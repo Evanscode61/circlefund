@@ -9,8 +9,16 @@ from common.response_provider import APIResponse
 from utils.decorator import require_permission
 from utils.pagination import paginated_response
 
-from .serializers import ContributionPlanSerializer, ContributionPlansQuerySerializer
-from .services import ContributionPlanService
+from .serializers import (
+    ContributionPlanSerializer,
+    ContributionPlansQuerySerializer,
+    MemberSubscriptionCreateSerializer,
+    MemberSubscriptionSerializer,
+    MemberSubscriptionUpdateSerializer,
+)
+from .services import ContributionPlanService, MemberSubscriptionService
+
+SUBSCRIPTION_WRITE_PERMISSIONS = ("contributions.view", "contributions.manage")
 
 
 class ContributionPlanListCreateView(APIView):
@@ -64,4 +72,80 @@ class ContributionPlanDetailView(APIView):
         )
         return APIResponse.success(
             "Contribution plan updated", ContributionPlanSerializer(plan).data
+        )
+
+
+class MemberSubscriptionCreateView(APIView):
+    @require_permission(SUBSCRIPTION_WRITE_PERMISSIONS, lock_group=True)
+    def post(
+        self, request: Request, plan_id: UUID, *, acting_membership: Membership
+    ) -> Response:
+        serializer = MemberSubscriptionCreateSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        subscription = MemberSubscriptionService.subscribe_member_to_plan(
+            acting_membership=acting_membership, plan_id=plan_id, **serializer.validated_data
+        )
+        return APIResponse.created(
+            "Member subscription created", MemberSubscriptionSerializer(subscription).data
+        )
+
+
+class MemberSubscriptionListView(APIView):
+    @require_permission("contributions.view", pass_membership=True)
+    def get(self, request: Request, *, acting_membership: Membership) -> Response:
+        return paginated_response(
+            request,
+            MemberSubscriptionService.get_member_subscriptions(acting_membership),
+            "results",
+            MemberSubscriptionSerializer().to_representation,
+            message="Member subscriptions retrieved",
+            include_count=True,
+        )
+
+
+class MemberSubscriptionDetailView(APIView):
+    @require_permission("contributions.view", pass_membership=True)
+    def get(
+        self, request: Request, subscription_id: UUID, *, acting_membership: Membership
+    ) -> Response:
+        subscription = MemberSubscriptionService.get_member_subscription(
+            acting_membership, subscription_id
+        )
+        return APIResponse.success(
+            "Member subscription retrieved", MemberSubscriptionSerializer(subscription).data
+        )
+
+    @require_permission(SUBSCRIPTION_WRITE_PERMISSIONS, lock_group=True)
+    def patch(
+        self, request: Request, subscription_id: UUID, *, acting_membership: Membership
+    ) -> Response:
+        serializer = MemberSubscriptionUpdateSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        subscription = MemberSubscriptionService.update_member_subscription(
+            acting_membership=acting_membership,
+            subscription_id=subscription_id,
+            **serializer.validated_data,
+        )
+        return APIResponse.success(
+            "Member subscription updated", MemberSubscriptionSerializer(subscription).data
+        )
+
+
+class MemberSubscriptionActionView(APIView):
+    action = ""
+    actions = {
+        "cancel": MemberSubscriptionService.cancel_member_subscription,
+        "pause": MemberSubscriptionService.pause_member_subscription,
+        "resume": MemberSubscriptionService.resume_member_subscription,
+    }
+
+    @require_permission(SUBSCRIPTION_WRITE_PERMISSIONS, lock_group=True)
+    def post(
+        self, request: Request, subscription_id: UUID, *, acting_membership: Membership
+    ) -> Response:
+        subscription = self.actions[self.action](
+            acting_membership=acting_membership, subscription_id=subscription_id
+        )
+        return APIResponse.success(
+            "Member subscription updated", MemberSubscriptionSerializer(subscription).data
         )

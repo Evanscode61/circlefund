@@ -133,6 +133,9 @@ class Membership(BaseModel):
                 fields=["group", "user"], name="unique_user_membership_per_group"
             ),
             models.UniqueConstraint(
+                fields=("id", "group"), name="membership_id_group_unique"
+            ),
+            models.UniqueConstraint(
                 fields=["group", "member_number"], name="unique_member_number_per_group"
             ),
             models.CheckConstraint(
