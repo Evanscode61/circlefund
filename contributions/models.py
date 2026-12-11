@@ -183,6 +183,67 @@ class ContributionPlan(GenericBaseModel):
         )
 
 
+class ContributionPeriod(BaseModel):
+    group = models.ForeignKey(
+        "chamas.Group", on_delete=models.PROTECT, related_name="contribution_periods"
+    )
+    plan = models.ForeignKey(
+        ContributionPlan, on_delete=models.PROTECT, related_name="periods"
+    )
+    plan_name = models.CharField(max_length=200)
+    start_date = models.DateField()
+    end_date = models.DateField()
+    due_date = models.DateField()
+    frequency = models.CharField(max_length=12, choices=Frequency.choices)
+    amount_type = models.CharField(max_length=20, choices=AmountType.choices)
+    default_amount = models.DecimalField(
+        max_digits=14, decimal_places=2, null=True, blank=True
+    )
+    is_mandatory = models.BooleanField()
+    currency = models.CharField(max_length=3)
+    request_key = models.CharField(max_length=132, editable=False)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                fields=("plan", "start_date"), name="contrib_period_plan_start_unique"
+            ),
+            models.UniqueConstraint(
+                fields=("plan", "request_key"), name="contrib_period_request_unique"
+            ),
+            models.UniqueConstraint(
+                fields=("plan",),
+                condition=Q(frequency=Frequency.ONCE),
+                name="contrib_period_once_unique",
+            ),
+            models.CheckConstraint(
+                condition=Q(end_date__gte=F("start_date"), due_date__gte=F("start_date")),
+                name="contrib_period_dates_ordered",
+            ),
+            models.CheckConstraint(
+                condition=(
+                    Q(frequency=Frequency.ONCE, end_date=F("start_date"))
+                    | Q(frequency__in=tuple(OFFSET_LIMITS), due_date__lte=F("end_date"))
+                ),
+                name="contrib_period_due_window",
+            ),
+            models.CheckConstraint(
+                condition=(
+                    Q(amount_type=AmountType.ANY, default_amount__isnull=True)
+                    | Q(
+                        amount_type__in=(AmountType.FIXED, AmountType.MINIMUM_FLOOR),
+                        default_amount__isnull=False,
+                        default_amount__gt=0,
+                    )
+                ),
+                name="contrib_period_amount_valid",
+            ),
+        ]
+        indexes = [
+            models.Index(fields=("group", "start_date"), name="contrib_period_group_start_idx"),
+        ]
+
+
 class SubscriptionStatus(models.TextChoices):
     ACTIVE = "active", "Active"
     PAUSED = "paused", "Paused"
