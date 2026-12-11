@@ -7,6 +7,7 @@ from .models import (
     CALENDAR_FREQUENCIES,
     OFFSET_LIMITS,
     AmountType,
+    ContributionPeriod,
     ContributionPlan,
     Frequency,
     MemberSubscription,
@@ -154,6 +155,41 @@ class ContributionPlansQuerySerializer(serializers.Serializer):
         choices=("date_created", "-date_created", "name", "-name"),
         default="-date_created",
     )
+
+
+class ContributionPeriodCreateSerializer(serializers.Serializer):
+    idempotency_key = serializers.RegexField(
+        r"\A[!-~]+\Z", max_length=128, trim_whitespace=False, required=False
+    )
+
+
+class PeriodPlanSerializer(serializers.Serializer):
+    id = serializers.UUIDField(source="plan_id")
+    name = serializers.CharField(source="plan_name")
+
+
+class ContributionPeriodSerializer(serializers.ModelSerializer):
+    group_id = serializers.UUIDField(read_only=True)
+    plan = PeriodPlanSerializer(source="*", read_only=True)
+    created_at = serializers.DateTimeField(source="date_created", read_only=True)
+
+    class Meta:
+        model = ContributionPeriod
+        fields = (
+            "id",
+            "group_id",
+            "plan",
+            "start_date",
+            "end_date",
+            "due_date",
+            "frequency",
+            "amount_type",
+            "default_amount",
+            "is_mandatory",
+            "currency",
+            "created_at",
+        )
+        read_only_fields = fields
 
 
 class MemberSubscriptionSerializer(serializers.ModelSerializer):

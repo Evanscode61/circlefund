@@ -1,6 +1,7 @@
 from django.urls import path
 
 from .views import (
+    ContributionPeriodCreateView,
     ContributionPlanDetailView,
     ContributionPlanListCreateView,
     MemberSubscriptionActionView,
@@ -19,6 +20,11 @@ urlpatterns = [
         "groups/<uuid:group_id>/contribution-plans/<uuid:plan_id>/",
         ContributionPlanDetailView.as_view(),
         name="group-contribution-plan-detail",
+    ),
+    path(
+        "groups/<uuid:group_id>/contribution-plans/<uuid:plan_id>/periods/",
+        ContributionPeriodCreateView.as_view(),
+        name="group-contribution-period-create",
     ),
     path(
         "groups/<uuid:group_id>/contribution-plans/<uuid:plan_id>/subscriptions/",

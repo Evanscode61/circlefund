@@ -1,5 +1,6 @@
 from uuid import UUID
 
+from rest_framework.exceptions import ValidationError
 from rest_framework.request import Request
 from rest_framework.response import Response
 from rest_framework.views import APIView
@@ -10,13 +11,15 @@ from utils.decorator import require_permission
 from utils.pagination import paginated_response
 
 from .serializers import (
+    ContributionPeriodCreateSerializer,
+    ContributionPeriodSerializer,
     ContributionPlanSerializer,
     ContributionPlansQuerySerializer,
     MemberSubscriptionCreateSerializer,
     MemberSubscriptionSerializer,
     MemberSubscriptionUpdateSerializer,
 )
-from .services import ContributionPlanService, MemberSubscriptionService
+from .services import ContributionPeriodService, ContributionPlanService, MemberSubscriptionService
 
 SUBSCRIPTION_WRITE_PERMISSIONS = ("contributions.view", "contributions.manage")
 
@@ -73,6 +76,27 @@ class ContributionPlanDetailView(APIView):
         return APIResponse.success(
             "Contribution plan updated", ContributionPlanSerializer(plan).data
         )
+
+
+class ContributionPeriodCreateView(APIView):
+    @require_permission("contributions.manage", lock_group=True)
+    def post(
+        self, request: Request, plan_id: UUID, *, acting_membership: Membership
+    ) -> Response:
+        if request.data:
+            raise ValidationError({"body": "Period creation does not accept a request body."})
+        key = request.headers.get("Idempotency-Key")
+        serializer = ContributionPeriodCreateSerializer(
+            data={} if key is None else {"idempotency_key": key}
+        )
+        serializer.is_valid(raise_exception=True)
+        period, created = ContributionPeriodService.create_contribution_period(
+            group_id=acting_membership.group_id, plan_id=plan_id, **serializer.validated_data
+        )
+        data = ContributionPeriodSerializer(period).data
+        if created:
+            return APIResponse.created("Contribution period created successfully", data)
+        return APIResponse.success("Contribution period already exists", data)
 
 
 class MemberSubscriptionCreateView(APIView):

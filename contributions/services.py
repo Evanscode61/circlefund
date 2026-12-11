@@ -4,16 +4,19 @@ from typing import Any
 from uuid import UUID
 
 from django.core.exceptions import PermissionDenied, ValidationError
+from django.db import transaction
 from django.db.models import QuerySet
 from django.utils import timezone
 from rest_framework.exceptions import NotFound
 
 from accounts.access import has_permission
 from chamas.models import Membership
-from common.exceptions import SubscriptionConflict
+from chamas.services import GroupService
+from common.exceptions import ContributionPeriodConflict, SubscriptionConflict
 
 from .models import (
     AmountType,
+    ContributionPeriod,
     ContributionPlan,
     Frequency,
     MemberSubscription,
@@ -40,12 +43,16 @@ class ContributionPlanService:
         plan: ContributionPlan, **fields: Any
     ) -> ContributionPlan:
         """Update only the plan row under the permission decorator's group lock."""
-        changed = []
-        for field, value in fields.items():
-            if getattr(plan, field) != value:
-                setattr(plan, field, value)
-                changed.append(field)
+        changed = {
+            field: value for field, value in fields.items() if getattr(plan, field) != value
+        }
+        if changed.keys() & {"frequency", "start_date"} and plan.periods.exists():
+            raise ContributionPeriodConflict(
+                "The frequency and start date cannot change after a period has been created."
+            )
         if changed:
+            for field, value in changed.items():
+                setattr(plan, field, value)
             plan.save(update_fields=(*changed, "updated_at"))
         return plan
 
@@ -72,6 +79,67 @@ class ContributionPlanService:
             )
         except ContributionPlan.DoesNotExist:
             raise NotFound("Contribution plan not found.") from None
+
+
+class ContributionPeriodService:
+    @staticmethod
+    @transaction.atomic
+    def create_contribution_period(
+        *, group_id: UUID, plan_id: UUID, idempotency_key: str | None = None
+    ) -> tuple[ContributionPeriod, bool]:
+        group = GroupService.lock_group(group_id)
+        plan = ContributionPlanService.get_contribution_plan_details(group.pk, plan_id)
+        periods = plan.periods.all()
+        today = timezone.localdate()
+        request_key = f"key:{idempotency_key}" if idempotency_key else f"day:{today}"
+        previous_result = periods.filter(request_key=request_key).first()
+        if previous_result is not None:
+            return previous_result, False
+
+        if not plan.is_active:
+            raise ContributionPeriodConflict("This contribution plan is inactive.")
+        if plan.start_date > today:
+            raise ContributionPeriodConflict("This contribution plan has not started.")
+
+        latest = periods.order_by("-start_date").first()
+        if latest is not None and (plan.frequency == Frequency.ONCE or latest.frequency == Frequency.ONCE):
+            raise ContributionPeriodConflict("This one-time plan already has a period.")
+        try:
+            start = plan.start_date if latest is None else latest.end_date + timedelta(days=1)
+            if start > today:
+                raise ContributionPeriodConflict("The next contribution period has not started.")
+            if plan.end_date is not None and start > plan.end_date:
+                raise ContributionPeriodConflict("This contribution plan has no remaining periods.")
+            if plan.frequency == Frequency.ONCE:
+                end, due = start, plan.due_date
+            else:
+                next_start = plan.next_subscription_start(start)
+                end = next_start - timedelta(days=1)
+                due = plan.recurring_due_date(start, next_start)
+        except (OverflowError, ValueError):
+            raise ContributionPeriodConflict("The next period is outside the supported date range.") from None
+
+        existing = periods.filter(start_date=start).first()
+        if existing is not None:
+            return existing, False
+        if periods.filter(start_date__lte=end, end_date__gte=start).exists():
+            raise ContributionPeriodConflict("The new period overlaps an existing period.")
+
+        period = ContributionPeriod.objects.create(
+            group=group,
+            plan=plan,
+            plan_name=plan.name,
+            start_date=start,
+            end_date=end,
+            due_date=due,
+            frequency=plan.frequency,
+            amount_type=plan.amount_type,
+            default_amount=plan.default_amount,
+            is_mandatory=plan.is_mandatory,
+            currency=group.currency,
+            request_key=request_key,
+        )
+        return period, True
 
 
 class MemberSubscriptionService:
